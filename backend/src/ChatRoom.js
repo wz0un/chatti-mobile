@@ -4,6 +4,12 @@
  * Maneja WebSocket connections, broadcasting de mensajes y persistencia en SQLite
  */
 import { vapidConfigFromEnv, sendWebPush, listKeysPaginated } from './WebPush.js';
+import {
+    loadRoomAuth,
+    isProtectedRoom,
+    verifyRoomTicket,
+    authResponse,
+} from './authHelpers.js';
 
 export class ChatRoom {
     constructor(state, env) {
@@ -71,6 +77,26 @@ export class ChatRoom {
         // deep-links web (/room/:roomId) en las notificaciones push.
         this.roomId = url.pathname.split('/')[3];
 
+        // Salas privadas/con contraseña con propietario verificable requieren
+        // un ticket válido antes de cualquier upgrade, historial o mensaje.
+        const auth = await loadRoomAuth(this.env, this.roomId);
+        if (isProtectedRoom(auth) && auth.enforce === true) {
+            const ticket = url.searchParams.get('ticket') || request.headers.get('X-Room-Ticket');
+            let userId = url.searchParams.get('userId');
+            if (!userId && request.method !== 'GET' && request.method !== 'OPTIONS') {
+                try {
+                    const body = await request.clone().json();
+                    userId = body?.userId || null;
+                } catch {
+                    // Extracción de userId best-effort
+                }
+            }
+
+            if (!await verifyRoomTicket(this.env, this.roomId, ticket, userId)) {
+                return authResponse(401, { error: 'Room authorization required' });
+            }
+        }
+
         // Upgrade HTTP request to WebSocket
         if (request.headers.get('Upgrade') === 'websocket') {
             return this.handleWebSocket(request);
@@ -105,28 +131,12 @@ export class ChatRoom {
         // Aceptar la conexión WebSocket usando la API de hibernación
         this.state.acceptWebSocket(server);
 
-        // Metadata inicial del usuario en el socket
+        // Metadata inicial del usuario en el socket (sin datos hasta el join)
         server.serializeAttachment({
             username: null,
             userId: null,
             joinedAt: Date.now()
         });
-
-        // Enviar historial reciente al nuevo usuario
-        if (this.recentMessages.length > 0) {
-            server.send(JSON.stringify({
-                type: 'history',
-                messages: this.recentMessages
-            }));
-        }
-
-        // Enviar lista de usuarios conectados
-        const userList = Array.from(this.users.keys());
-        server.send(JSON.stringify({
-            type: 'user_list',
-            users: userList,
-            totalUsers: userList.length
-        }));
 
         return new Response(null, {
             status: 101,
@@ -189,6 +199,21 @@ export class ChatRoom {
             totalUsers: this.users.size,
             timestamp: Date.now()
         });
+
+        // Enviar historial y lista de usuarios solo tras procesar el join
+        if (this.recentMessages.length > 0) {
+            ws.send(JSON.stringify({
+                type: 'history',
+                messages: this.recentMessages
+            }));
+        }
+
+        const userList = Array.from(this.users.keys());
+        ws.send(JSON.stringify({
+            type: 'user_list',
+            users: userList,
+            totalUsers: userList.length
+        }));
 
         console.log(`User ${username} joined room`);
     }

@@ -6,6 +6,16 @@ import {
     listWebPushSubscriptions,
     deleteWebPushSubscriptions,
 } from './WebPush.js';
+import {
+    verifyDeviceBinding,
+    issueRoomTicket,
+    verifyRoomTicket,
+    loadRoomAuth,
+    saveRoomAuth,
+    isProtectedRoom,
+    saveDmParticipants,
+    authResponse,
+} from './authHelpers.js';
 
 const PBKDF2_ITERATIONS = 100000;
 const PBKDF2_HASH = 'SHA-256';
@@ -259,6 +269,11 @@ export default {
                     });
                 }
 
+                // Short-lived signed ticket for password/owner protected rooms
+                if (url.pathname === `/api/room/${roomId}/ticket` && request.method === 'POST') {
+                    return this.ticketForRoom(request, env, roomId, corsHeaders);
+                }
+
                 // Delegar al Durable Object correspondiente
                 return this.joinRoom(request, env, roomId, corsHeaders);
             }
@@ -299,7 +314,7 @@ export default {
     async createRoom(request, env, corsHeaders) {
         try {
             const body = await request.json();
-            const { name, isPrivate, password, owner } = body;
+            const { name, isPrivate, password, owner, ownerUserId, userId, deviceId } = body || {};
 
             // Generar ID único para la sala
             const roomId = this.generateRoomId();
@@ -323,6 +338,33 @@ export default {
                     roomId: roomId,
                     createdAt: roomMetadata.createdAt
                 }
+            });
+
+            // Índice por roomId y registro de autorización (nunca expuesto en las respuestas)
+            await env.ROOMS_KV.put(`roomindex:${roomId}`, JSON.stringify(roomMetadata));
+
+            let verifiedOwnerUserId = null;
+            if (deviceId) {
+                for (const candidateOwnerId of [ownerUserId, userId]) {
+                    if (!candidateOwnerId) continue;
+                    const binding = await verifyDeviceBinding(env, candidateOwnerId, deviceId);
+                    if (binding.ok) {
+                        verifiedOwnerUserId = binding.user.userId;
+                        break;
+                    }
+                }
+            }
+
+            // Strict ticket enforcement applies only when the creator supplied
+            // a verifiable owner identity. Deployed clients do not yet send
+            // ownerUserId/deviceId, so their rooms keep legacy behavior until
+            // the Tier 2 client contract lands (see docs/SECURITY-AUTHZ.md).
+            await saveRoomAuth(env, roomId, {
+                isPrivate: !!isPrivate,
+                hasPassword: !!password,
+                passwordHash: password ? await derivePasswordHash(password) : null,
+                ownerUserId: verifiedOwnerUserId,
+                enforce: !!verifiedOwnerUserId,
             });
 
             console.log(`Room created: ${roomId}`);
@@ -355,7 +397,7 @@ export default {
             const cursor = url.searchParams.get('cursor');
             const limit = parseInt(url.searchParams.get('limit') || '20');
 
-            // Listar keys con prefijo "room:"
+            // Listar keys con prefijo "room:", excluyendo índices y registros de autorización
             const listOptions = {
                 prefix: 'room:',
                 limit: Math.min(limit, 100), // Max 100 por seguridad
@@ -363,12 +405,34 @@ export default {
             };
 
             const list = await env.ROOMS_KV.list(listOptions);
+            const roomKeys = list.keys.filter(key =>
+                key.name.startsWith('room:') &&
+                !key.name.startsWith('roomauth:') &&
+                !key.name.startsWith('roomindex:')
+            );
+
+            // Un llamador sin credenciales verificadas nunca ve salas privadas.
+            const binding = url.searchParams.get('userId') && url.searchParams.get('deviceId')
+                ? await verifyDeviceBinding(env, url.searchParams.get('userId'), url.searchParams.get('deviceId'))
+                : null;
+            const authenticatedUserId = binding?.ok ? binding.user.userId : null;
 
             // Obtener metadatos de cada sala
-            const roomPromises = list.keys.map(async (key) => {
+            const roomPromises = roomKeys.map(async (key) => {
                 try {
                     const data = await env.ROOMS_KV.get(key.name);
-                    return data ? JSON.parse(data) : null;
+                    if (!data) return null;
+                    const room = JSON.parse(data);
+                    if (!room) return null;
+                    if (room.isPrivate) {
+                        if (!authenticatedUserId || !room.id) return null;
+                        const auth = await loadRoomAuth(env, room.id);
+                        if (!auth || auth.enforce !== true || !auth.ownerUserId ||
+                            auth.ownerUserId.toLowerCase() !== authenticatedUserId.toLowerCase()) {
+                            return null;
+                        }
+                    }
+                    return room;
                 } catch (error) {
                     console.error(`Error reading room ${key.name}:`, error);
                     return null;
@@ -415,6 +479,41 @@ export default {
         }
 
         try {
+            // Salas con contraseña o privadas creadas con propietario verificable
+            // requieren un ticket firmado
+            const auth = await loadRoomAuth(env, roomId);
+            if (isProtectedRoom(auth) && auth.enforce === true) {
+                const url = new URL(request.url);
+                const ticket = url.searchParams.get('ticket') || request.headers.get('X-Room-Ticket');
+                let userId = url.searchParams.get('userId');
+                let deviceId = url.searchParams.get('deviceId');
+                if (request.method === 'POST') {
+                    try {
+                        const body = await request.clone().json();
+                        if (body && typeof body === 'object') {
+                            if (!userId && typeof body.userId === 'string') userId = body.userId;
+                            if (!deviceId && typeof body.deviceId === 'string') deviceId = body.deviceId;
+                        }
+                    } catch {
+                        // Cuerpo ausente o no JSON; el ticket se valida igualmente.
+                    }
+                }
+
+                const validTicket = await verifyRoomTicket(env, roomId, ticket, userId);
+                if (!validTicket) {
+                    // Diferenciar identidad conocida pero no autorizada en salas privadas
+                    // de propietario sin contraseña (403 vs 401 por ticket ausente/inválido).
+                    if (auth.isPrivate && !auth.hasPassword && !ticket && userId) {
+                        const binding = await verifyDeviceBinding(env, userId, deviceId);
+                        if (binding.ok && (!auth.ownerUserId ||
+                            auth.ownerUserId.toLowerCase() !== binding.user.userId.toLowerCase())) {
+                            return authResponse(403, { error: 'Room authorization required' }, corsHeaders);
+                        }
+                    }
+                    return authResponse(401, { error: 'Room authorization required' }, corsHeaders);
+                }
+            }
+
             // Obtener o crear Durable Object para esta sala
             const id = env.CHAT_ROOMS.idFromName(roomId);
             const room = env.CHAT_ROOMS.get(id);
@@ -430,6 +529,71 @@ export default {
                 status: 500,
                 headers: { ...corsHeaders, 'Content-Type': 'application/json' }
             });
+        }
+    },
+
+    /**
+     * Issue a short-lived HMAC-signed ticket for a password-protected or
+     * owner-only private room. Password/owner verification happens here, never
+     * in the client payloads forwarded to the Durable Object.
+     */
+    async ticketForRoom(request, env, roomId, corsHeaders) {
+        try {
+            const auth = await loadRoomAuth(env, roomId);
+            if (!auth) {
+                return authResponse(404, { success: false, error: 'Room not found' }, corsHeaders);
+            }
+
+            let body = {};
+            try {
+                body = await request.json() || {};
+            } catch {
+                // Missing/invalid JSON is treated as missing credentials.
+            }
+
+            if (auth.hasPassword || auth.passwordHash) {
+                const password = body.password;
+                if (typeof password !== 'string' || !password ||
+                    !auth.passwordHash || !(await verifyPassword(password, auth.passwordHash))) {
+                    return authResponse(401, {
+                        success: false,
+                        error: 'Contraseña de sala incorrecta'
+                    }, corsHeaders);
+                }
+
+                let boundUserId = null;
+                if (auth.ownerUserId && body.userId && body.deviceId) {
+                    const binding = await verifyDeviceBinding(env, body.userId, body.deviceId);
+                    if (binding.ok &&
+                        binding.user.userId.toLowerCase() === String(auth.ownerUserId).toLowerCase()) {
+                        boundUserId = binding.user.userId;
+                    }
+                }
+
+                const ticket = await issueRoomTicket(env, { roomId, userId: boundUserId });
+                return authResponse(200, { success: true, ticket }, corsHeaders);
+            }
+
+            if (auth.isPrivate) {
+                const binding = await verifyDeviceBinding(env, body.userId, body.deviceId);
+                if (!binding.ok || !auth.ownerUserId ||
+                    auth.ownerUserId.toLowerCase() !== binding.user.userId.toLowerCase()) {
+                    return authResponse(403, {
+                        success: false,
+                        error: 'Solo el propietario puede acceder a esta sala privada'
+                    }, corsHeaders);
+                }
+
+                const ticket = await issueRoomTicket(env, { roomId, userId: binding.user.userId });
+                return authResponse(200, { success: true, ticket }, corsHeaders);
+            }
+
+            // Public room without password: no authorization needed.
+            const ticket = await issueRoomTicket(env, { roomId, userId: null });
+            return authResponse(200, { success: true, ticket }, corsHeaders);
+        } catch (error) {
+            console.error('Error issuing room ticket:', error);
+            return authResponse(500, { success: false, error: error.message }, corsHeaders);
         }
     },
 
@@ -494,10 +658,9 @@ export default {
                 JSON.stringify(user)
             );
 
-            // Also index by deviceId if provided (for backward compatibility)
-            if (deviceId) {
-                await env.ROOMS_KV.put(`user:device:${deviceId}`, JSON.stringify(user));
-            }
+            // Canonical device index: always written so verifyDeviceBinding works
+            // even when the client did not supply a deviceId on registration.
+            await env.ROOMS_KV.put(`user:device:${user.deviceId}`, JSON.stringify(user));
 
             console.log(`User registered: ${user.fullUsername}`);
 
@@ -661,19 +824,30 @@ export default {
                 });
             }
 
-            console.log(`Deleting user account: ${userId}`);
+            // Verify canonical identity/device binding before ANY KV deletion
+            const binding = await verifyDeviceBinding(env, userId, deviceId);
+            if (!binding.ok) {
+                return authResponse(binding.status, {
+                    success: false,
+                    error: binding.error
+                }, corsHeaders);
+            }
 
-            // 1. Get user data to clean up indices
-            const userDataString = await env.ROOMS_KV.get(`user:id:${userId}`);
+            // Canonical fields only — never trust raw client values for cleanup
+            const user = binding.user;
+            const canonicalUserId = user.userId;
+            const canonicalDeviceId = user.deviceId;
 
-            // 2. Delete all conversations involving this user
+            console.log(`Deleting user account: ${canonicalUserId}`);
+
+            // 1. Delete all conversations involving this user
             // We need to delete references for BOTH participants to truly "delete messages" access
             const listOptions = {
-                prefix: `dm:conversation:${userId}:`,
+                prefix: `dm:conversation:${canonicalUserId}:`,
                 limit: 100 // Process in batches if needed, simpler for now
             };
 
-            let list = await env.ROOMS_KV.list(listOptions);
+            const list = await env.ROOMS_KV.list(listOptions);
 
             // Iterate and delete
             const conversationcleanupPromises = list.keys.map(async (key) => {
@@ -682,11 +856,14 @@ export default {
                     const conv = JSON.parse(convDataString);
                     const conversationId = conv.conversationId;
 
-                    // Delete for me
-                    await env.ROOMS_KV.delete(`dm:conversation:${userId}:${conversationId}`);
+                    // Delete for me (keep shared dm:participants so surviving
+                    // participants retain access to their own conversation)
+                    await env.ROOMS_KV.delete(`dm:conversation:${canonicalUserId}:${conversationId}`);
 
                     // Delete for other participants
-                    const otherParticipants = conv.participants.filter(p => p !== userId);
+                    const needle = canonicalUserId.toLowerCase();
+                    const otherParticipants = (conv.participants || [])
+                        .filter(p => String(p).toLowerCase() !== needle);
                     for (const otherId of otherParticipants) {
                         await env.ROOMS_KV.delete(`dm:conversation:${otherId}:${conversationId}`);
                     }
@@ -695,28 +872,18 @@ export default {
 
             await Promise.all(conversationcleanupPromises);
 
-            // 3. Delete User Indices
-            // Delete device mapping
-            if (deviceId) {
-                await env.ROOMS_KV.delete(`user:device:${deviceId}`);
-            } else if (userDataString) {
-                // Try to find deviceId from user data if not provided
-                const u = JSON.parse(userDataString);
-                if (u.deviceId) {
-                    await env.ROOMS_KV.delete(`user:device:${u.deviceId}`);
-                }
+            // 2. Delete User Indices (canonical device, username and ID)
+            if (canonicalDeviceId) {
+                await env.ROOMS_KV.delete(`user:device:${canonicalDeviceId}`);
+            }
+            if (user.username && user.discriminator) {
+                await env.ROOMS_KV.delete(`user:username:${user.username}:${user.discriminator}`);
             }
 
-            // Delete username index and ID index
-            if (userDataString) {
-                const u = JSON.parse(userDataString);
-                await env.ROOMS_KV.delete(`user:username:${u.username}:${u.discriminator}`);
-            }
+            // 3. Delete web push subscriptions (browsers) for this user
+            await deleteWebPushSubscriptions(env, canonicalUserId);
 
-            // 4. Delete web push subscriptions (browsers) for this user
-            await deleteWebPushSubscriptions(env, userId);
-
-            await env.ROOMS_KV.delete(`user:id:${userId}`);
+            await env.ROOMS_KV.delete(`user:id:${canonicalUserId}`);
 
             return new Response(JSON.stringify({
                 success: true,
@@ -768,9 +935,36 @@ export default {
                 });
             }
 
-            const key = webPushKey(userId, deviceId);
+            // Verify canonical identity/device binding before any KV put/delete
+            const binding = await verifyDeviceBinding(env, userId, deviceId);
+            if (!binding.ok) {
+                return authResponse(binding.status, {
+                    success: false,
+                    error: binding.error
+                }, corsHeaders);
+            }
+
+            const key = webPushKey(binding.user.userId, binding.user.deviceId);
 
             if (action === 'remove') {
+                if (typeof body.endpoint === 'string' && body.endpoint) {
+                    const stored = await env.ROOMS_KV.get(key);
+                    let storedEndpoint = null;
+                    if (stored) {
+                        try {
+                            storedEndpoint = JSON.parse(stored)?.endpoint;
+                        } catch {
+                            storedEndpoint = null;
+                        }
+                    }
+                    if (storedEndpoint !== body.endpoint) {
+                        return authResponse(403, {
+                            success: false,
+                            error: 'Endpoint de suscripción no coincide'
+                        }, corsHeaders);
+                    }
+                }
+
                 await env.ROOMS_KV.delete(key);
                 return new Response(JSON.stringify({ success: true }), {
                     status: 200,
@@ -850,26 +1044,55 @@ export default {
                 });
             }
 
-            const userDataString = await env.ROOMS_KV.get(`user:id:${userId}`);
-            if (!userDataString) {
-                return new Response(JSON.stringify({
-                    success: false,
-                    error: 'Usuario no encontrado'
-                }), {
-                    status: 404,
-                    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-                });
+            let binding = await verifyDeviceBinding(env, userId, deviceId);
+            let adoptedDeviceId = null;
+
+            // Reinstall / device rotation: deployed mobile clients call this
+            // endpoint on startup with a new deviceId before any re-login.
+            // Allow adoption only when the deviceId is not bound to another
+            // user; full proof of possession requires Tier 2 session tokens.
+            if (!binding.ok && binding.status === 403) {
+                const raw = await env.ROOMS_KV.get(`user:id:${userId}`);
+                if (raw) {
+                    let canonicalUser = null;
+                    try { canonicalUser = JSON.parse(raw); } catch { /* ignore */ }
+                    const claimed = await env.ROOMS_KV.get(`user:device:${deviceId}`);
+                    let claimedByOther = false;
+                    if (claimed) {
+                        try {
+                            claimedByOther = JSON.parse(claimed)?.userId !== userId;
+                        } catch {
+                            claimedByOther = true;
+                        }
+                    }
+                    if (canonicalUser && !claimedByOther) {
+                        adoptedDeviceId = canonicalUser.deviceId;
+                        binding = { ok: true, user: canonicalUser };
+                    }
+                }
             }
 
-            const userData = JSON.parse(userDataString);
-            const previousDeviceId = userData.deviceId;
+            if (!binding.ok) {
+                return authResponse(binding.status, {
+                    success: false,
+                    error: binding.error
+                }, corsHeaders);
+            }
+
+            // Canonical record from user:id
+            const userData = binding.user;
+            if (adoptedDeviceId) {
+                userData.deviceId = deviceId;
+            }
             userData.expoPushToken = expoPushToken;
-            userData.deviceId = deviceId;
 
             const writes = [
-                env.ROOMS_KV.put(`user:id:${userId}`, JSON.stringify(userData)),
-                env.ROOMS_KV.put(`user:device:${deviceId}`, JSON.stringify(userData)),
+                env.ROOMS_KV.put(`user:id:${userData.userId}`, JSON.stringify(userData)),
+                env.ROOMS_KV.put(`user:device:${userData.deviceId}`, JSON.stringify(userData)),
             ];
+            if (adoptedDeviceId && adoptedDeviceId !== deviceId) {
+                writes.push(env.ROOMS_KV.delete(`user:device:${adoptedDeviceId}`));
+            }
 
             // Keep the username index canonical too; users/find reads it.
             if (userData.username && userData.discriminator) {
@@ -877,10 +1100,6 @@ export default {
                     `user:username:${userData.username}:${userData.discriminator}`,
                     JSON.stringify(userData)
                 ));
-            }
-
-            if (previousDeviceId && previousDeviceId !== deviceId) {
-                writes.push(env.ROOMS_KV.delete(`user:device:${previousDeviceId}`));
             }
 
             await Promise.all(writes);
@@ -1092,8 +1311,39 @@ export default {
                 });
             }
 
+            if (String(userId).toLowerCase() === String(recipientId).toLowerCase()) {
+                return new Response(JSON.stringify({
+                    success: false,
+                    error: 'userId and recipientId must be different'
+                }), {
+                    status: 400,
+                    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+                });
+            }
+
             // Generate deterministic conversation ID (always same for same pair)
             const conversationId = this.generateConversationId(userId, recipientId);
+
+            // Canonical participant record used by DirectMessage authorization
+            await saveDmParticipants(env, conversationId, [userId, recipientId]);
+
+            const participants = [userId, recipientId].sort();
+            const conversationData = {
+                conversationId,
+                participants,
+                createdAt: Date.now(),
+                lastMessage: null,
+            };
+            const conversationKeys = [
+                `dm:conversation:${userId}:${conversationId}`,
+                `dm:conversation:${recipientId}:${conversationId}`,
+            ];
+            const existing = await Promise.all(
+                conversationKeys.map(key => env.ROOMS_KV.get(key))
+            );
+            await Promise.all(conversationKeys.map((key, index) =>
+                existing[index] ? null : env.ROOMS_KV.put(key, JSON.stringify(conversationData))
+            ));
 
             console.log(`DM conversation ID generated: ${conversationId}`);
 
@@ -1609,6 +1859,9 @@ export default {
                 `contact:accepted:${recipientId}:${senderId}`,
                 JSON.stringify(contactData)
             );
+
+            // Canonical participant record used by DirectMessage authorization
+            await saveDmParticipants(env, conversationId, [senderId, recipientId]);
 
             // Create DM conversation metadata
             const conversationData = {
