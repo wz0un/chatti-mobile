@@ -57,11 +57,12 @@ An independent read-only review identified 3 HIGH deployed-client regressions an
 ## 4. Verification evidence (2026-12-22, local; QA + CTO sign-off still pending)
 
 - [x] Syntax: `node --check` on `backend/src/authHelpers.js`, `backend/src/index.js`, `backend/src/DirectMessage.js`, `backend/src/ChatRoom.js`, `backend/src/index.test.js`, `backend/src/authz.node.test.js` — pass (exit 0).
-- [x] Node standalone authz suite: `node --test backend/src/authz.node.test.js` — **5/5 pass** (`tests 5, pass 5, fail 0`, ~332 ms): device binding + reinstall recovery, password room passwordHash + ticket gate + public/legacy room unchanged, DM canonical participants/legacy lazy migration/no outsider history/peer key only/forged recipient rejected, ChatRoom protected room WS/HTTP denial + no pre-join frames.
+- [x] Backend Vitest suite: `corepack pnpm --dir backend test` — **2 files / 36 tests pass** after pinning `vitest` to `^4.1.0` (resolved 4.1.12) in `backend/package.json` + `backend/pnpm-lock.yaml`; `@cloudflare/vitest-plugin@1.1.13` only supports `vitest ^4.1.0`. `backend/vitest.config.js` excludes `src/authz.node.test.js`, which uses Node's `node:test` runner directly.
+- [x] Node standalone authz suite: `node --test backend/src/authz.node.test.js` — **5/5 pass** (`tests 5, pass 5, fail 0`, ~352 ms): device binding + reinstall recovery, password room passwordHash + ticket gate + public/legacy room unchanged, DM canonical participants/legacy lazy migration/no outsider history/peer key only/forged recipient rejected, ChatRoom protected room WS/HTTP denial + no pre-join frames.
 - [x] Independent read-only review of the full diff completed; HIGH compatibility regressions fixed as documented in §2, residual items tracked for Tier 2.
 - [x] Web regression (`corepack pnpm --dir web typecheck`, `lint`, `test`) — pass: `tsc -b --pretty false` exit 0, `eslint .` exit 0, `vitest run` **9 files / 125 tests passed**.
 - [x] `git diff --check` — pass (no whitespace errors).
-- [ ] Backend automated suite: `corepack pnpm test` in `backend/` (blocked in this Windows environment: `vitest@5.0.5` + `@cloudflare/vitest-plugin@1.1.13` fails to start `cloudflare-pool` with `SyntaxError: Unexpected identifier 'file'`; CI/Linux with supported Vitest 4 must confirm the updated `backend/src/index.test.js` suite).
+- [x] `corepack pnpm --dir backend install --frozen-lockfile` — pass (CI lockfile parity).
 - [ ] QA manual/functional checks on staging: register→login→delete happy path, cross-user forgery denial, web push toggle, Expo push-token refresh after reinstall, public room WS/HTTP, protected-room denial, DM participant denial — _pending_.
 - [ ] Re-run independent review on the revised diff (optional, recommended before merge).
 - [ ] CTO/Staff technical review + acceptance of Tier 1 residual risk and Tier 2 decision — _pending_.
