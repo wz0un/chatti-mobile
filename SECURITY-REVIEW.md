@@ -21,3 +21,7 @@ Date: 2026-11-23
 ## Dependency patch
 
 Integrated Dependabot commit `446770d` on branch `bugfix/security-patches`, updating backend and web dependency manifests and lockfiles.
+
+## Remediation status (2026-12-22)
+
+Tier 1 backend-only hardening is in progress on `bugfix/security-authz` (see `docs/SECURITY-AUTHZ.md`). These four findings remain **OPEN / NOT DONE** until QA functional validation and CTO/Staff sign-off. Full cryptographic authentication (Tier 2) requires a Staff-approved client contract change touching mobile sources.

@@ -172,10 +172,25 @@ describe('Chatti Workers API', () => {
             return response;
         };
 
+        // Device binding requires canonical user records (user:id + user:device).
+        const register = async (username, deviceId) => {
+            const request = new Request('http://example.com/api/auth/register', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username, password: 'secret123', deviceId })
+            });
+            const ctx = createExecutionContext();
+            const response = await worker.fetch(request, env, ctx);
+            await waitOnExecutionContext(ctx);
+            expect(response.status).toBe(200);
+            return (await response.json()).user;
+        };
+
         it('registers a browser subscription', async () => {
+            const user = await register('webpushuser1', 'browser-1');
             const response = await callWebPush({
-                userId: 'user-webpush-1',
-                deviceId: 'browser-1',
+                userId: user.userId,
+                deviceId: user.deviceId,
                 action: 'register',
                 subscription: VALID_SUBSCRIPTION
             });
@@ -184,15 +199,16 @@ describe('Chatti Workers API', () => {
             const data = await response.json();
             expect(data.success).toBe(true);
 
-            const stored = await env.ROOMS_KV.get('user:user-webpush-1:webpush:browser-1');
+            const stored = await env.ROOMS_KV.get(`user:${user.userId}:webpush:${user.deviceId}`);
             expect(stored).toBeDefined();
             expect(JSON.parse(stored).endpoint).toBe(VALID_SUBSCRIPTION.endpoint);
         });
 
         it('rejects a register without a subscription', async () => {
+            const user = await register('webpushuser2', 'browser-2');
             const response = await callWebPush({
-                userId: 'user-webpush-2',
-                deviceId: 'browser-2',
+                userId: user.userId,
+                deviceId: user.deviceId,
                 action: 'register'
             });
 
@@ -202,9 +218,10 @@ describe('Chatti Workers API', () => {
         });
 
         it('rejects a non-https endpoint', async () => {
+            const user = await register('webpushuser3', 'browser-3');
             const response = await callWebPush({
-                userId: 'user-webpush-3',
-                deviceId: 'browser-3',
+                userId: user.userId,
+                deviceId: user.deviceId,
                 action: 'register',
                 subscription: { ...VALID_SUBSCRIPTION, endpoint: 'http://insecure.example.com/push' }
             });
@@ -215,31 +232,34 @@ describe('Chatti Workers API', () => {
         });
 
         it('removes an existing subscription', async () => {
+            const user = await register('webpushuser4', 'browser-4');
             await callWebPush({
-                userId: 'user-webpush-4',
-                deviceId: 'browser-4',
+                userId: user.userId,
+                deviceId: user.deviceId,
                 action: 'register',
                 subscription: VALID_SUBSCRIPTION
             });
 
             const response = await callWebPush({
-                userId: 'user-webpush-4',
-                deviceId: 'browser-4',
-                action: 'remove'
+                userId: user.userId,
+                deviceId: user.deviceId,
+                action: 'remove',
+                endpoint: VALID_SUBSCRIPTION.endpoint
             });
 
             expect(response.status).toBe(200);
             const data = await response.json();
             expect(data.success).toBe(true);
 
-            const stored = await env.ROOMS_KV.get('user:user-webpush-4:webpush:browser-4');
+            const stored = await env.ROOMS_KV.get(`user:${user.userId}:webpush:${user.deviceId}`);
             expect(stored).toBeNull();
         });
 
         it('rejects an unknown action', async () => {
+            const user = await register('webpushuser5', 'browser-5');
             const response = await callWebPush({
-                userId: 'user-webpush-5',
-                deviceId: 'browser-5',
+                userId: user.userId,
+                deviceId: user.deviceId,
                 action: 'upsert',
                 subscription: VALID_SUBSCRIPTION
             });
@@ -256,7 +276,7 @@ describe('Chatti Workers API', () => {
             const registerRequest = new Request('http://example.com/api/auth/register', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ username: 'pushuser', password: 'secret123' })
+                body: JSON.stringify({ username: 'pushuser', password: 'secret123', deviceId: 'device-expo-1' })
             });
             const regCtx = createExecutionContext();
             const regResponse = await worker.fetch(registerRequest, env, regCtx);
@@ -540,8 +560,16 @@ describe('Chatti Workers API', () => {
         it('keeps users/find and contacts/request consistent after update-push-token changes deviceId', async () => {
             const user = await register('m2recipient', 'device-old');
 
-            // Simulate the M2 stale mapping: the old device index is gone.
+            // Simulate the M2 stale mapping: the old device index is gone, and
+            // the client adopts the new device on login before updating its token.
             await env.ROOMS_KV.delete('user:device:device-old');
+
+            const relogin = await call('/api/auth/login', {
+                fullUsername: user.fullUsername,
+                password: 'secret123',
+                deviceId: 'device-new'
+            });
+            expect(relogin.status).toBe(200);
 
             const update = await call('/api/auth/update-push-token', {
                 userId: user.userId,
@@ -608,6 +636,314 @@ describe('Chatti Workers API', () => {
                 'GET'
             );
             expect((await found.json()).user.deviceId).toBe('device-after');
+        });
+    });
+
+    describe('Tier 1 authorization hardening (SECURITY-REVIEW findings #1, #2, #4)', () => {
+        const call = async (path, body, method = 'POST', headers = {}) => {
+            const request = new Request(`http://example.com${path}`, {
+                method,
+                headers: { 'Content-Type': 'application/json', ...headers },
+                ...(body !== null ? { body: JSON.stringify(body) } : {})
+            });
+            const ctx = createExecutionContext();
+            const response = await worker.fetch(request, env, ctx);
+            await waitOnExecutionContext(ctx);
+            return response;
+        };
+
+        const register = async (username, deviceId) => {
+            const response = await call('/api/auth/register', {
+                username,
+                password: 'secret123',
+                deviceId
+            });
+            expect(response.status).toBe(200);
+            return (await response.json()).user;
+        };
+
+        it('writes the canonical user:device index even when no deviceId is supplied', async () => {
+            const user = await register('authznodevice');
+            expect(user.deviceId).toBeTruthy();
+            const stored = await env.ROOMS_KV.get(`user:device:${user.deviceId}`);
+            expect(stored).toBeTruthy();
+            expect(JSON.parse(stored).userId).toBe(user.userId);
+        });
+
+        it('finding #1: rejects forged account deletion with 403 and preserves the victim', async () => {
+            const victim = await register('authzvictim', 'device-victim');
+            const attacker = await register('authzattacker', 'device-attacker');
+
+            const forged = await call('/api/auth/delete', {
+                userId: victim.userId,
+                deviceId: attacker.deviceId
+            });
+            expect(forged.status).toBe(403);
+            expect((await forged.json()).success).toBe(false);
+            expect(await env.ROOMS_KV.get(`user:id:${victim.userId}`)).toBeTruthy();
+
+            const missingDevice = await call('/api/auth/delete', { userId: victim.userId });
+            expect(missingDevice.status).toBe(400);
+            expect(await env.ROOMS_KV.get(`user:id:${victim.userId}`)).toBeTruthy();
+
+            const unknown = await call('/api/auth/delete', {
+                userId: 'user-unknown',
+                deviceId: attacker.deviceId
+            });
+            expect(unknown.status).toBe(404);
+
+            const legitimate = await call('/api/auth/delete', {
+                userId: victim.userId,
+                deviceId: victim.deviceId
+            });
+            expect(legitimate.status).toBe(200);
+            expect(await env.ROOMS_KV.get(`user:id:${victim.userId}`)).toBeNull();
+            expect(await env.ROOMS_KV.get(`user:device:${victim.deviceId}`)).toBeNull();
+        });
+
+        it('finding #4: rejects forged webpush registration/removal and endpoint mismatch', async () => {
+            const victim = await register('authzpushvictim', 'device-push-victim');
+            const attacker = await register('authzpushattacker', 'device-push-attacker');
+            const subscription = {
+                endpoint: 'https://updates.push.services.mozilla.com/wpush/v2/authz',
+                keys: { p256dh: 'p', auth: 'a' }
+            };
+
+            const forgedRegister = await call('/api/auth/webpush', {
+                userId: victim.userId,
+                deviceId: attacker.deviceId,
+                action: 'register',
+                subscription
+            });
+            expect(forgedRegister.status).toBe(403);
+            expect(await env.ROOMS_KV.get(
+                `user:${victim.userId}:webpush:${attacker.deviceId}`
+            )).toBeNull();
+
+            const legitRegister = await call('/api/auth/webpush', {
+                userId: victim.userId,
+                deviceId: victim.deviceId,
+                action: 'register',
+                subscription
+            });
+            expect(legitRegister.status).toBe(200);
+
+            const forgedRemove = await call('/api/auth/webpush', {
+                userId: victim.userId,
+                deviceId: attacker.deviceId,
+                action: 'remove',
+                endpoint: subscription.endpoint
+            });
+            expect(forgedRemove.status).toBe(403);
+            expect(await env.ROOMS_KV.get(
+                `user:${victim.userId}:webpush:${victim.deviceId}`
+            )).toBeTruthy();
+
+            const wrongEndpoint = await call('/api/auth/webpush', {
+                userId: victim.userId,
+                deviceId: victim.deviceId,
+                action: 'remove',
+                endpoint: 'https://updates.push.services.mozilla.com/wpush/v2/other'
+            });
+            expect(wrongEndpoint.status).toBe(403);
+            expect(await env.ROOMS_KV.get(
+                `user:${victim.userId}:webpush:${victim.deviceId}`
+            )).toBeTruthy();
+
+            const legitRemove = await call('/api/auth/webpush', {
+                userId: victim.userId,
+                deviceId: victim.deviceId,
+                action: 'remove',
+                endpoint: subscription.endpoint
+            });
+            expect(legitRemove.status).toBe(200);
+            expect(await env.ROOMS_KV.get(
+                `user:${victim.userId}:webpush:${victim.deviceId}`
+            )).toBeNull();
+        });
+
+        it('finding #4: rejects forged update-push-token with 403', async () => {
+            const victim = await register('authztokenvictim', 'device-token-victim');
+            const attacker = await register('authztokenattacker', 'device-token-attacker');
+
+            const forged = await call('/api/auth/update-push-token', {
+                userId: victim.userId,
+                deviceId: attacker.deviceId,
+                expoPushToken: 'ExponentPushToken[forged]'
+            });
+            expect(forged.status).toBe(403);
+            const stored = JSON.parse(await env.ROOMS_KV.get(`user:id:${victim.userId}`));
+            expect(stored.expoPushToken).not.toBe('ExponentPushToken[forged]');
+        });
+
+        it('finding #2: password room requires a signed ticket and never stores plaintext', async () => {
+            const owner = await register('authzroompwowner', 'device-room-pw-owner');
+            const created = await call('/api/room/create', {
+                name: 'Secret Room',
+                isPrivate: true,
+                password: 'room-secret',
+                owner: 'owner',
+                ownerUserId: owner.userId,
+                userId: owner.userId,
+                deviceId: owner.deviceId
+            });
+            expect(created.status).toBe(200);
+            const { room } = await created.json();
+
+            const auth = JSON.parse(await env.ROOMS_KV.get(`roomauth:${room.id}`));
+            expect(auth.hasPassword).toBe(true);
+            expect(auth.isPrivate).toBe(true);
+            expect(auth.passwordHash).toMatch(/^pbkdf2\$sha256\$/);
+            expect(JSON.stringify(auth)).not.toContain('room-secret');
+            expect(await env.ROOMS_KV.get(`roomindex:${room.id}`)).toBeTruthy();
+
+            const deniedInfo = await call(`/api/room/${room.id}/info`, null, 'GET');
+            expect(deniedInfo.status).toBe(401);
+            expect((await deniedInfo.json()).error).toBe('Room authorization required');
+
+            const deniedPost = await call(`/api/room/${room.id}/post`, {
+                username: 'test-user',
+                content: 'hi'
+            });
+            expect(deniedPost.status).toBe(401);
+
+            const wrongTicket = await call(`/api/room/${room.id}/ticket`, { password: 'wrong' });
+            expect(wrongTicket.status).toBe(401);
+
+            const missingTicket = await call(`/api/room/${room.id}/ticket`, {});
+            expect(missingTicket.status).toBe(401);
+
+            const issued = await call(`/api/room/${room.id}/ticket`, { password: 'room-secret' });
+            expect(issued.status).toBe(200);
+            const ticketData = await issued.json();
+            expect(ticketData.success).toBe(true);
+            expect(typeof ticketData.ticket).toBe('string');
+            expect(ticketData.ticket.split('.')).toHaveLength(2);
+
+            const allowedInfo = await call(
+                `/api/room/${room.id}/info?ticket=${encodeURIComponent(ticketData.ticket)}`,
+                null,
+                'GET'
+            );
+            expect(allowedInfo.status).toBe(200);
+
+            const allowedHeader = await call(
+                `/api/room/${room.id}/info`,
+                null,
+                'GET',
+                { 'X-Room-Ticket': ticketData.ticket }
+            );
+            expect(allowedHeader.status).toBe(200);
+
+            const deniedBadHeader = await call(
+                `/api/room/${room.id}/info`,
+                null,
+                'GET',
+                { 'X-Room-Ticket': 'forged.ticket' }
+            );
+            expect(deniedBadHeader.status).toBe(401);
+
+            const listed = await call('/api/rooms', null, 'GET');
+            expect(listed.status).toBe(200);
+            const listedRooms = (await listed.json()).rooms;
+            expect(listedRooms.some(r => r.id === room.id)).toBe(false);
+            expect(listedRooms.every(r => !r.passwordHash && r.isPrivate !== true)).toBe(true);
+        });
+
+        it('finding #2: private owner-only room issues owner-bound tickets only', async () => {
+            const owner = await register('authzroomowner', 'device-room-owner');
+            const attacker = await register('authzroomattacker', 'device-room-attacker');
+
+            const created = await call('/api/room/create', {
+                name: 'Owner Only Room',
+                isPrivate: true,
+                ownerUserId: owner.userId,
+                userId: owner.userId,
+                deviceId: owner.deviceId
+            });
+            expect(created.status).toBe(200);
+            const { room } = await created.json();
+
+            const auth = JSON.parse(await env.ROOMS_KV.get(`roomauth:${room.id}`));
+            expect(auth.ownerUserId).toBe(owner.userId);
+            expect(auth.passwordHash).toBeNull();
+
+            const denied = await call(`/api/room/${room.id}/info`, null, 'GET');
+            expect(denied.status).toBe(401);
+
+            const forged = await call(`/api/room/${room.id}/ticket`, {
+                userId: attacker.userId,
+                deviceId: attacker.deviceId
+            });
+            expect(forged.status).toBe(403);
+
+            const issued = await call(`/api/room/${room.id}/ticket`, {
+                userId: owner.userId,
+                deviceId: owner.deviceId
+            });
+            expect(issued.status).toBe(200);
+            const { ticket } = await issued.json();
+
+            const wrongUser = await call(
+                `/api/room/${room.id}/info?ticket=${encodeURIComponent(ticket)}&userId=${encodeURIComponent(attacker.userId)}`,
+                null,
+                'GET'
+            );
+            expect(wrongUser.status).toBe(401);
+
+            const allowed = await call(
+                `/api/room/${room.id}/info?ticket=${encodeURIComponent(ticket)}&userId=${encodeURIComponent(owner.userId)}`,
+                null,
+                'GET'
+            );
+            expect(allowed.status).toBe(200);
+
+            const unknownRoom = await call('/api/room/noauthroom/ticket', {});
+            expect(unknownRoom.status).toBe(404);
+        });
+
+        it('writes canonical DM participants when starting a DM or accepting a contact request', async () => {
+            const alice = await register('authzdmalice', 'device-dm-alice');
+            const bob = await register('authzdmbob', 'device-dm-bob');
+
+            const self = await call('/api/dm/start', {
+                userId: alice.userId,
+                recipientId: alice.userId
+            });
+            expect(self.status).toBe(400);
+
+            const started = await call('/api/dm/start', {
+                userId: alice.userId,
+                recipientId: bob.userId
+            });
+            expect(started.status).toBe(200);
+            const { conversationId } = await started.json();
+            const participants = JSON.parse(
+                await env.ROOMS_KV.get(`dm:participants:${conversationId}`)
+            );
+            expect(participants.participants.sort()).toEqual([alice.userId, bob.userId].sort());
+            const conv = JSON.parse(
+                await env.ROOMS_KV.get(`dm:conversation:${alice.userId}:${conversationId}`)
+            );
+            expect(conv.lastMessage).toBeNull();
+
+            const contactRequest = await call('/api/contacts/request', {
+                senderId: alice.userId,
+                recipientDeviceId: bob.deviceId,
+                senderUsername: alice.fullUsername
+            });
+            expect(contactRequest.status).toBe(200);
+            const { requestId } = await contactRequest.json();
+            const accepted = await call('/api/contacts/accept', {
+                requestId,
+                userId: bob.userId
+            });
+            expect(accepted.status).toBe(200);
+            const acceptedParticipants = JSON.parse(
+                await env.ROOMS_KV.get(`dm:participants:${(await accepted.json()).conversationId}`)
+            );
+            expect(acceptedParticipants.participants.sort())
+                .toEqual([alice.userId, bob.userId].sort());
         });
     });
 });
