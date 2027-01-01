@@ -4,6 +4,13 @@
  * Does NOT decrypt messages - acts as a secure relay
  */
 import { vapidConfigFromEnv, sendWebPush, listWebPushSubscriptions } from './WebPush.js';
+import {
+    resolveDmParticipants,
+    dmParticipantIndex,
+    isDmParticipant,
+    canonicalDmPeer,
+    authResponse,
+} from './authHelpers.js';
 
 export class DirectMessage {
     constructor(state, env) {
@@ -94,11 +101,39 @@ export class DirectMessage {
         const corsHeaders = {
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type, Upgrade, Connection, Sec-WebSocket-Key, Sec-WebSocket-Version, Sec-WebSocket-Protocol',
+            'Access-Control-Allow-Headers': 'Content-Type, Authorization, Upgrade, Connection, Sec-WebSocket-Key, Sec-WebSocket-Version, Sec-WebSocket-Protocol',
         };
 
         if (request.method === 'OPTIONS') {
             return new Response(null, { headers: corsHeaders });
+        }
+
+        const isKeyExchange = url.pathname.endsWith('/key-exchange') && request.method === 'POST';
+        const isApiEndpoint =
+            url.pathname.endsWith('/messages') ||
+            url.pathname.endsWith('/info') ||
+            isKeyExchange;
+
+        let keyExchangeBody = null;
+        if (isApiEndpoint) {
+            // Solo los participantes canónicos de la conversación pueden leer
+            // historial, info o intercambiar claves por HTTP.
+            const participants = await resolveDmParticipants(this.env, this.conversationId);
+            let userId = null;
+            if (request.method === 'GET') {
+                userId = url.searchParams.get('userId');
+            } else {
+                try {
+                    keyExchangeBody = await request.json();
+                    userId = keyExchangeBody?.userId || null;
+                } catch {
+                    userId = null;
+                }
+            }
+
+            if (!isDmParticipant(participants, userId)) {
+                return authResponse(403, { success: false, error: 'Forbidden' }, corsHeaders);
+            }
         }
 
         // Upgrade a WebSocket para chat en tiempo real
@@ -117,9 +152,8 @@ export class DirectMessage {
             return this.getConversationInfo(corsHeaders);
         }
 
-        if (url.pathname.endsWith('/key-exchange') && request.method === 'POST') {
-            const body = await request.json();
-            return this.handleKeyExchange(body, corsHeaders);
+        if (isKeyExchange) {
+            return this.handleKeyExchange(keyExchangeBody, corsHeaders);
         }
 
         return new Response('Not found', { status: 404, headers: corsHeaders });
@@ -135,21 +169,13 @@ export class DirectMessage {
         // Aceptar la conexión WebSocket
         this.state.acceptWebSocket(server);
 
-        // Metadata inicial del usuario
+        // Metadata inicial del usuario (sin identidad hasta el join autorizado)
         server.serializeAttachment({
             userId: null,
             username: null,
             publicKey: null,
             joinedAt: Date.now()
         });
-
-        // Enviar historial reciente al nuevo usuario
-        if (this.recentMessages.length > 0) {
-            server.send(JSON.stringify({
-                type: 'history',
-                messages: this.recentMessages
-            }));
-        }
 
         return new Response(null, {
             status: 101,
@@ -166,19 +192,19 @@ export class DirectMessage {
 
             switch (data.type) {
                 case 'join':
-                    this.handleJoin(ws, data);
+                    await this.handleJoin(ws, data);
                     break;
 
                 case 'encrypted_message':
-                    this.handleEncryptedMessage(ws, data);
+                    await this.handleEncryptedMessage(ws, data);
                     break;
 
                 case 'key_exchange':
-                    this.handleKeyExchangeWS(ws, data);
+                    await this.handleKeyExchangeWS(ws, data);
                     break;
 
                 case 'typing':
-                    this.handleTyping(ws, data);
+                    await this.handleTyping(ws, data);
                     break;
 
                 default:
@@ -194,71 +220,121 @@ export class DirectMessage {
     }
 
     /**
+     * Rechaza un socket no autorizado sin tocar su attachment ni el estado.
+     */
+    async denyUnauthorizedWebSocket(ws) {
+        try {
+            ws.send(JSON.stringify({
+                type: 'error',
+                code: 'FORBIDDEN',
+                message: 'Not a participant'
+            }));
+            ws.close(4403, 'Forbidden');
+        } catch (error) {
+            console.error('Error rejecting unauthorized socket:', error);
+        }
+    }
+
+    /**
      * Usuario se une a la conversación
      */
-    handleJoin(ws, data) {
+    async handleJoin(ws, data) {
         const { userId, username, publicKey } = data;
+        const participants = await resolveDmParticipants(this.env, this.conversationId);
+
+        if (!isDmParticipant(participants, userId)) {
+            await this.denyUnauthorizedWebSocket(ws);
+            return;
+        }
+
+        const canonicalUserId = participants.find(
+            p => String(p).toLowerCase() === String(userId).toLowerCase()
+        ) || userId;
 
         // Guardar metadata en el socket
         ws.serializeAttachment({
-            userId,
+            userId: canonicalUserId,
             username,
             publicKey,
             joinedAt: Date.now()
         });
 
         // Almacenar en participantes activos
-        this.participants.set(userId, { username, ws, publicKey });
+        this.participants.set(canonicalUserId, { username, ws, publicKey });
 
         // Guardar/actualizar clave pública en DB
         if (publicKey) {
             this.sql.exec(`
                 INSERT OR REPLACE INTO participant_keys (userId, username, publicKey, lastSeen)
                 VALUES (?, ?, ?, ?)
-            `, userId, username, publicKey, Date.now());
+            `, canonicalUserId, username, publicKey, Date.now());
         }
 
         // Notificar al otro participante
-        this.broadcast({
+        await this.broadcast({
             type: 'user_joined',
-            userId,
+            userId: canonicalUserId,
             username,
             publicKey,
             timestamp: Date.now()
         }, ws);
 
-        console.log(`User ${username} (${userId}) joined conversation`);
+        // Enviar historial únicamente a este socket ya autorizado
+        ws.send(JSON.stringify({
+            type: 'history',
+            messages: this.recentMessages
+        }));
+
+        console.log(`User ${username} (${canonicalUserId}) joined conversation`);
     }
 
     /**
      * Maneja envío de mensaje cifrado via WebSocket
      */
-    handleEncryptedMessage(ws, data) {
+    async handleEncryptedMessage(ws, data) {
         const attachment = ws.deserializeAttachment();
-        if (!attachment || !attachment.userId) {
-            console.warn('Message received from user without userId');
+        const participants = await resolveDmParticipants(this.env, this.conversationId);
+        if (!attachment?.userId || !isDmParticipant(participants, attachment.userId)) {
+            await this.denyUnauthorizedWebSocket(ws);
+            return;
+        }
+
+        const recipientId = canonicalDmPeer(participants, attachment.userId);
+        if (!recipientId) {
+            await this.denyUnauthorizedWebSocket(ws);
+            return;
+        }
+
+        if (data.recipientId != null &&
+            String(data.recipientId).toLowerCase() !== recipientId.toLowerCase()) {
+            console.warn('Rejected encrypted message with forged recipientId');
+            await this.denyUnauthorizedWebSocket(ws);
             return;
         }
 
         const messageData = {
             id: data.id || crypto.randomUUID(),
             senderId: attachment.userId,
-            recipientId: data.recipientId,
+            recipientId,
             encryptedContent: data.encryptedContent,
             iv: data.iv,
             senderPublicKey: attachment.publicKey,
             timestamp: Date.now()
         };
 
-        this.persistAndRelay(messageData);
+        await this.persistAndRelay(messageData);
     }
 
     /**
      * Intercambio de claves públicas via WebSocket
      */
-    handleKeyExchangeWS(ws, data) {
+    async handleKeyExchangeWS(ws, data) {
         const attachment = ws.deserializeAttachment();
-        if (!attachment || !attachment.userId) return;
+        const participants = await resolveDmParticipants(this.env, this.conversationId);
+        if (!attachment?.userId || !isDmParticipant(participants, attachment.userId)) {
+            await this.denyUnauthorizedWebSocket(ws);
+            return;
+        }
 
         // Actualizar clave pública del usuario
         if (data.publicKey) {
@@ -272,7 +348,7 @@ export class DirectMessage {
             `, attachment.userId, attachment.username, data.publicKey, Date.now());
 
             // Enviar al otro participante
-            this.broadcast({
+            await this.broadcast({
                 type: 'key_exchanged',
                 userId: attachment.userId,
                 publicKey: data.publicKey,
@@ -285,7 +361,7 @@ export class DirectMessage {
      * Intercambio de claves vía HTTP
      */
     async handleKeyExchange(data, corsHeaders) {
-        const { userId, username, publicKey } = data;
+        const { userId, username, publicKey } = data || {};
 
         if (!userId || !publicKey) {
             return new Response(JSON.stringify({
@@ -297,18 +373,31 @@ export class DirectMessage {
             });
         }
 
+        const participants = await resolveDmParticipants(this.env, this.conversationId);
+        if (!isDmParticipant(participants, userId)) {
+            return authResponse(403, { success: false, error: 'Forbidden' }, corsHeaders);
+        }
+
+        const canonicalUserId = participants.find(
+            p => String(p).toLowerCase() === String(userId).toLowerCase()
+        ) || userId;
+        const peerId = canonicalDmPeer(participants, canonicalUserId);
+        if (!peerId) {
+            return authResponse(403, { success: false, error: 'Forbidden' }, corsHeaders);
+        }
+
         // Guardar clave pública
         this.sql.exec(`
             INSERT OR REPLACE INTO participant_keys (userId, username, publicKey, lastSeen)
             VALUES (?, ?, ?, ?)
-        `, userId, username, publicKey, Date.now());
+        `, canonicalUserId, username, publicKey, Date.now());
 
-        // Obtener clave pública del otro participante
+        // Obtener únicamente la clave pública del par canónico
         const otherKeyResult = this.sql.exec(`
             SELECT publicKey FROM participant_keys
-            WHERE userId != ?
+            WHERE userId = ?
             LIMIT 1
-        `, userId);
+        `, peerId);
 
         const otherKey = [...otherKeyResult][0]?.publicKey || null;
 
@@ -323,7 +412,7 @@ export class DirectMessage {
     /**
      * Persiste mensaje cifrado y lo reenvía al destinatario
      */
-    persistAndRelay(message) {
+    async persistAndRelay(message) {
         try {
             // 1. Escribir mensaje cifrado en SQLite
             this.sql.exec(`
@@ -347,7 +436,7 @@ export class DirectMessage {
             }
 
             // 3. Relay a los participantes (broadcast)
-            this.broadcast({
+            await this.broadcast({
                 type: 'encrypted_message',
                 ...message
             });
@@ -377,38 +466,47 @@ export class DirectMessage {
      * Updates the conversation list in KV for participants
      */
     async updateConversationsList(message) {
-        let conversationId = this.conversationId;
-
-        // Fallback: Generate conversation ID if missing
-        if (!conversationId) {
-            const [u1, u2] = [message.senderId, message.recipientId].sort();
-            const combined = `${u1}:${u2}`;
-            let hash = 0;
-            for (let i = 0; i < combined.length; i++) {
-                const char = combined.charCodeAt(i);
-                hash = ((hash << 5) - hash) + char;
-                hash = hash & hash;
-            }
-            conversationId = `dm_${Math.abs(hash).toString(36)}_v2`;
-            console.log(`Generated fallback conversationId: ${conversationId}`);
-        }
-
-        const baseData = {
-            conversationId: conversationId,
-            participants: [message.senderId, message.recipientId].sort(),
-            createdAt: message.timestamp,
-            lastMessage: {
-                content: message.encryptedContent ? '🔒 Mensaje Cifrado' : 'Mensaje',
-                timestamp: message.timestamp,
-                senderId: message.senderId
-            }
-        };
-
         try {
+            // Las identidades se resuelven desde el registro canónico de la
+            // conversación, nunca desde IDs arbitrarios del cliente.
+            const participants = await resolveDmParticipants(this.env, this.conversationId);
+            const senderId = participants?.find(
+                p => String(p).toLowerCase() === String(message.senderId).toLowerCase()
+            );
+            const recipientId = senderId ? canonicalDmPeer(participants, senderId) : null;
+            if (!senderId || !recipientId) return;
+
+            let conversationId = this.conversationId;
+
+            // Fallback: Generate conversation ID if missing
+            if (!conversationId) {
+                const [u1, u2] = [senderId, recipientId].sort();
+                const combined = `${u1}:${u2}`;
+                let hash = 0;
+                for (let i = 0; i < combined.length; i++) {
+                    const char = combined.charCodeAt(i);
+                    hash = ((hash << 5) - hash) + char;
+                    hash = hash & hash;
+                }
+                conversationId = `dm_${Math.abs(hash).toString(36)}_v2`;
+                console.log(`Generated fallback conversationId: ${conversationId}`);
+            }
+
+            const baseData = {
+                conversationId: conversationId,
+                participants: [senderId, recipientId].sort(),
+                createdAt: message.timestamp,
+                lastMessage: {
+                    content: message.encryptedContent ? '🔒 Mensaje Cifrado' : 'Mensaje',
+                    timestamp: message.timestamp,
+                    senderId
+                }
+            };
+
             // Actualizar para el Remitente
             // Necesitamos los datos del Destinatario para que el remitente vea su nombre
-            const recipientData = await this.env.ROOMS_KV.get(`user:id:${message.recipientId}`);
-            const senderData = await this.env.ROOMS_KV.get(`user:id:${message.senderId}`);
+            const recipientData = await this.env.ROOMS_KV.get(`user:id:${recipientId}`);
+            const senderData = await this.env.ROOMS_KV.get(`user:id:${senderId}`);
 
             if (recipientData) {
                 const recipient = JSON.parse(recipientData);
@@ -421,7 +519,7 @@ export class DirectMessage {
                     }
                 };
                 await this.env.ROOMS_KV.put(
-                    `dm:conversation:${message.senderId}:${conversationId}`,
+                    `dm:conversation:${senderId}:${conversationId}`,
                     JSON.stringify(senderConvoData)
                 );
             }
@@ -439,7 +537,7 @@ export class DirectMessage {
                     }
                 };
                 await this.env.ROOMS_KV.put(
-                    `dm:conversation:${message.recipientId}:${conversationId}`,
+                    `dm:conversation:${recipientId}:${conversationId}`,
                     JSON.stringify(recipientConvoData)
                 );
             }
@@ -457,17 +555,35 @@ export class DirectMessage {
      */
     async sendPushNotificationToUser(userId, senderId, conversationId, body) {
         try {
+            // El destinatario y el remitente deben validarse contra los
+            // participantes canónicos de esta conversación.
+            const participants = await resolveDmParticipants(this.env, this.conversationId);
+            const canonicalSender = participants?.find(
+                p => String(p).toLowerCase() === String(senderId).toLowerCase()
+            );
+            const canonicalRecipient = canonicalSender
+                ? canonicalDmPeer(participants, canonicalSender)
+                : null;
+            if (!canonicalRecipient ||
+                !userId ||
+                canonicalRecipient.toLowerCase() !== String(userId).toLowerCase()) {
+                return;
+            }
+
+            const recipientId = canonicalRecipient;
+            const canonicalSenderId = canonicalSender || senderId;
+
             // Get user data to find device/token
             // Since we don't have direct userId -> token mapping in memory, we check KV
             // We need to look up by user ID.
-            // In index.js `registerUser` we added `user:id:${userId}` index.
+            // In index.js `registerUser` we added `user:id:${recipientId}` index.
 
-            const userData = await this.env.ROOMS_KV.get(`user:id:${userId}`);
+            const userData = await this.env.ROOMS_KV.get(`user:id:${recipientId}`);
             if (!userData) return;
 
             const user = JSON.parse(userData);
 
-            const sender = this.participants.get(senderId);
+            const sender = this.participants.get(canonicalSenderId);
             const senderName = sender?.username;
             const title = senderName ? `🔒 ${senderName}` : 'New encrypted message';
 
@@ -481,7 +597,7 @@ export class DirectMessage {
                     sound: 'default',
                     title,
                     body,
-                    data: { type: 'message', senderId, conversationId: conversationIdForDeepLink },
+                    data: { type: 'message', senderId: canonicalSenderId, conversationId: conversationIdForDeepLink },
                 };
 
                 await fetch('https://exp.host/--/api/v2/push/send', {
@@ -499,7 +615,7 @@ export class DirectMessage {
             const vapid = vapidConfigFromEnv(this.env);
             if (!vapid) return;
 
-            const subs = await listWebPushSubscriptions(this.env, userId);
+            const subs = await listWebPushSubscriptions(this.env, recipientId);
             await Promise.all(
                 subs.map(async ({ deviceId, subscription }) => {
                     try {
@@ -511,12 +627,12 @@ export class DirectMessage {
                             data: {
                                 kind: 'dm',
                                 conversationId: conversationIdForDeepLink,
-                                conversationPartnerId: senderId,
+                                conversationPartnerId: canonicalSenderId,
                             },
                         };
                         const result = await sendWebPush({ subscription, payload, vapid });
                         if (result.gone) {
-                            await this.env.ROOMS_KV.delete(`user:${userId}:webpush:${deviceId}`);
+                            await this.env.ROOMS_KV.delete(`user:${recipientId}:webpush:${deviceId}`);
                         }
                     } catch (error) {
                         console.error('Error sending DM web push:', error);
@@ -591,11 +707,15 @@ export class DirectMessage {
     /**
      * Indicador de "usuario está escribiendo"
      */
-    handleTyping(ws, data) {
+    async handleTyping(ws, data) {
         const attachment = ws.deserializeAttachment();
-        if (!attachment?.userId) return;
+        const participants = await resolveDmParticipants(this.env, this.conversationId);
+        if (!attachment?.userId || !isDmParticipant(participants, attachment.userId)) {
+            await this.denyUnauthorizedWebSocket(ws);
+            return;
+        }
 
-        this.broadcast({
+        await this.broadcast({
             type: 'typing',
             userId: attachment.userId,
             username: attachment.username,
@@ -614,7 +734,7 @@ export class DirectMessage {
             this.participants.delete(userId);
 
             // Notificar al otro usuario
-            this.broadcast({
+            await this.broadcast({
                 type: 'user_left',
                 userId: userId,
                 username: attachment.username,
@@ -633,18 +753,31 @@ export class DirectMessage {
     }
 
     /**
-     * Broadcast mensaje a todos los participantes (o todos excepto uno)
+     * Broadcast mensaje solo a sockets de participantes canónicos unidos
+     * (o todos excepto uno).
      */
-    broadcast(message, excludeWs = null) {
+    async broadcast(message, excludeWs = null) {
+        const participants = await resolveDmParticipants(this.env, this.conversationId);
+        const allowed = dmParticipantIndex(participants);
         const messageStr = JSON.stringify(message);
 
         for (const ws of this.state.getWebSockets()) {
-            if (ws !== excludeWs) {
-                try {
-                    ws.send(messageStr);
-                } catch (error) {
-                    console.error('Error sending to client:', error);
-                }
+            if (ws === excludeWs) continue;
+
+            let attachment;
+            try {
+                attachment = ws.deserializeAttachment();
+            } catch {
+                continue;
+            }
+            if (!attachment?.userId || !allowed.has(String(attachment.userId).toLowerCase())) {
+                continue;
+            }
+
+            try {
+                ws.send(messageStr);
+            } catch (error) {
+                console.error('Error sending to client:', error);
             }
         }
     }
